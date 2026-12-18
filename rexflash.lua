@@ -52,6 +52,92 @@ local function cwd_of(block_id)
     return (pwd.pwd:gsub("^file://[^/]*", ""):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
 end
 
+local FULL_FIRST = 64 * 1024
+local FULL_LIMIT = 384 * 1024
+local ACTIVE_LIMIT = 983040
+
+local function write_capture(content)
+    local ok_tmp, path = pcall(os.tmpname)
+    if not ok_tmp or type(path) ~= "string" or path == "" then return nil end
+    local fh = io.open(path, "wb")
+    if not fh then
+        pcall(os.remove, path)
+        return nil
+    end
+    local wrote = fh:write(content)
+    local closed = fh:close()
+    if wrote and closed then return path end
+    pcall(os.remove, path)
+    return nil
+end
+
+-- Two-stage RPC prefetch so the Rust overlay renders without spawning the `rex` CLI:
+-- 1. Normal panes (<= 384 KiB): fetch full history in 1-2 RPCs (exact OSC 8 / wrap context, no background CLI).
+-- 2. Huge scrollback (> 384 KiB) or scrollback=0: fetch only the active screen for O(1) startup,
+--    and let Rust upgrade scrollback in the background when on the primary screen.
+local function prefetch(block_id, want_history)
+    local ok_sz, sz = pcall(rex.block.call, TERMINAL, "size", { block_id = block_id })
+    local cols = ok_sz and type(sz) == "table" and type(sz.columns) == "number" and sz.columns > 0 and sz.columns or nil
+    local rows = ok_sz and type(sz) == "table" and type(sz.rows) == "number" and sz.rows > 0 and sz.rows or nil
+
+    local content, capture_live, no_history = nil, false, not want_history
+
+    if want_history then
+        local ok_fmt, fmt = pcall(rex.block.call, TERMINAL, "format", {
+            block_id = block_id,
+            format = "vt",
+            unwrap = true,
+            max_bytes = FULL_FIRST,
+        })
+        if ok_fmt and type(fmt) == "table" and type(fmt.content) == "string" then
+            if fmt.id == nil and (fmt.eof == nil or fmt.eof) and (not fmt.total or #fmt.content == fmt.total) then
+                content = fmt.content
+                no_history = true
+            elseif fmt.id ~= nil and type(fmt.total) == "number" and fmt.total <= FULL_LIMIT then
+                -- Offsets count raw bytes, while max_bytes counts JSON-encoded bytes.
+                local ok_r, rest = pcall(rex.block.call, TERMINAL, "blob_read", {
+                    block_id = block_id,
+                    id = fmt.id,
+                    offset = #fmt.content,
+                    max_bytes = FULL_LIMIT - FULL_FIRST,
+                })
+                if ok_r and type(rest) == "table" and rest.id == fmt.id and rest.eof and type(rest.data) == "string"
+                    and (#fmt.content + #rest.data == fmt.total)
+                then
+                    content = fmt.content .. rest.data
+                    no_history = true
+                end
+            end
+        end
+    end
+
+    if content == nil then
+        local ok_act, act = pcall(rex.block.call, TERMINAL, "format", {
+            block_id = block_id,
+            format = "vt",
+            unwrap = true,
+            area = { from = { tag = "active", x = 0, y = 0 } },
+            max_bytes = ACTIVE_LIMIT,
+        })
+        if ok_act and type(act) == "table" and type(act.content) == "string"
+            and act.id == nil and (act.eof == nil or act.eof)
+        then
+            content = act.content
+            capture_live = true
+            if want_history then
+                local ok_m, modes = pcall(rex.block.call, TERMINAL, "modes", { block_id = block_id })
+                if ok_m and type(modes) == "table" and modes.screen == "alternate" then
+                    no_history = true
+                end
+            end
+        end
+    end
+
+    local capture_file = content ~= nil and write_capture(content) or nil
+    if capture_file == nil then capture_live = false end
+    return cols, rows, capture_file, capture_live, no_history
+end
+
 -- Finds the rectangle of a block in a layout tree. The tree is nested tables; a block node has block_id and rect.
 local function find_rect(node, block_id)
     if type(node) ~= "table" then return nil end
@@ -118,17 +204,44 @@ return function(opts)
                 table.insert(argv, "--cwd")
                 table.insert(argv, cwd)
             end
+            local cols, rows, capture_file, capture_live, no_history = prefetch(ctx.block_id, opts.scrollback ~= 0)
+            if cols and rows then
+                table.insert(argv, "--cols")
+                table.insert(argv, tostring(cols))
+                table.insert(argv, "--rows")
+                table.insert(argv, tostring(rows))
+            end
+            if capture_file then
+                table.insert(argv, "--capture-file")
+                table.insert(argv, capture_file)
+                if capture_live then table.insert(argv, "--capture-live") end
+            end
+            if no_history then
+                table.insert(argv, "--no-history")
+            end
+            -- Errors already wait for a key; quick cancellation should close the overlay too.
+            local options = {
+                command = argv,
+                shell = "none",
+                exit = { on_completion = true, quick_exit_threshold_ms = 0 },
+                theme = opts.theme,
+            }
+            if cols and rows then
+                options.size = { columns = cols, rows = rows }
+            end
             local _, err = rex.session.new_layer {
                 bounds = bounds,
                 focus = true,
                 layout = rex.layout.block {
                     flavor = TERMINAL .. ".shell",
                     label = LABEL,
-                    -- Errors already wait for a key; quick cancellation should close the overlay too.
-                    options = { command = argv, shell = "none", exit = { on_completion = true, quick_exit_threshold_ms = 0 }, theme = opts.theme },
+                    options = options,
                 },
             }
-            if err ~= nil then error(err, 0) end
+            if err ~= nil then
+                if capture_file then pcall(os.remove, capture_file) end
+                error(err, 0)
+            end
         end
     end
 

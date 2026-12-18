@@ -2,10 +2,15 @@
 
 use serde_json::{Value, json};
 use std::ffi::OsString;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::JoinHandle;
 
 /// Where the Rex app keeps its command line tool on macOS.
 const APP_BIN_DIR: &str = "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS";
@@ -58,6 +63,37 @@ pub struct Size {
     pub rows: usize,
 }
 
+/// A background `rex capture` process that can be awaited on scroll or killed on exit.
+pub struct CaptureJob {
+    cancelled: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+    handle: Option<JoinHandle<Result<String, String>>>,
+}
+
+impl CaptureJob {
+    pub fn wait(mut self) -> Result<String, String> {
+        self.handle
+            .take()
+            .ok_or_else(|| "capture job already consumed".to_string())?
+            .join()
+            .map_err(|_| "capture task panicked".to_string())?
+    }
+}
+
+impl Drop for CaptureJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            if let Ok(mut guard) = self.child.lock()
+                && let Some(child) = guard.as_mut()
+            {
+                let _ = child.kill();
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
 /// `what` names the call in an error message. The arguments stay out of it, because they can hold screen text.
 fn run(what: &str, args: &[&str]) -> Result<String, String> {
     let out = rex_command()
@@ -68,7 +104,7 @@ fn run(what: &str, args: &[&str]) -> Result<String, String> {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("rex {what}: {}", err.trim()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8(out.stdout).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 fn paste_input(text: &str, bracketed: bool, codex_screen: &str) -> Result<String, String> {
@@ -109,6 +145,57 @@ impl Target {
             "capture",
             &["capture", "-s", &self.session, "-b", &self.block, "--format", "vt", "--unwrap"],
         )
+    }
+
+    /// Starts `capture_vt` on a background thread so the caller can render the live screen first
+    /// and cancel the capture immediately if the user exits without scrolling.
+    pub fn spawn_capture_vt(&self) -> CaptureJob {
+        let session = self.session.clone();
+        let block = self.block.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_ref = Arc::clone(&cancelled);
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let child_ref = Arc::clone(&child_slot);
+        let handle = std::thread::spawn(move || {
+            if cancelled_ref.load(Ordering::SeqCst) {
+                return Err("rex capture: cancelled".into());
+            }
+            let mut child = rex_command()
+                .args(["capture", "-s", &session, "-b", &block, "--format", "vt", "--unwrap"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("rex capture: {e}"))?;
+            let mut stdout = child.stdout.take().ok_or("rex capture: missing stdout pipe")?;
+            let mut stderr = child.stderr.take().ok_or("rex capture: missing stderr pipe")?;
+            {
+                let mut guard = child_ref.lock().map_err(|_| "rex capture: lock poisoned".to_string())?;
+                if cancelled_ref.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("rex capture: cancelled".into());
+                }
+                *guard = Some(child);
+            }
+            let mut buf = Vec::with_capacity(65536);
+            let read_res = stdout.read_to_end(&mut buf);
+            let status = {
+                let mut guard = child_ref.lock().map_err(|_| "rex capture: lock poisoned".to_string())?;
+                match guard.take() {
+                    Some(mut c) => c.wait().map_err(|e| format!("rex capture: {e}"))?,
+                    None => return Err("rex capture: cancelled".into()),
+                }
+            };
+            read_res.map_err(|e| format!("rex capture: {e}"))?;
+            if !status.success() {
+                let mut err = Vec::new();
+                let _ = stderr.read_to_end(&mut err);
+                return Err(format!("rex capture: {}", String::from_utf8_lossy(&err).trim()));
+            }
+            Ok(String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+        });
+        CaptureJob { cancelled, child: child_slot, handle: Some(handle) }
     }
 
     pub fn size(&self) -> Result<Size, String> {

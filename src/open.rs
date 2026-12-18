@@ -1,7 +1,8 @@
-//! Optional source-file opening in a Neovim pane. Other targets retain macOS Open.
+//! Open source files in Neovim and reveal local images in Finder. Other targets retain macOS Open.
 
 use crate::rex::Target;
 use regex::Regex;
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use url::Url;
@@ -108,8 +109,8 @@ fn is_code(path: &Path, mime: &str) -> bool {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     // shortcut: extensionless text/plain files use macOS Open; add recognized names when needed.
-    textual && (source_mime
-        || "c h cc hh cpp hpp cxx hxx m mm cs fs fsx vb go rs py pyi rb php java kt kts swift scala sc js jsx mjs cjs ts tsx mts cts vue svelte html htm css scss sass less sh bash zsh fish ps1 lua vim el ex exs erl hrl clj cljs cljc edn hs lhs ml mli r sql graphql gql proto nix json jsonc yaml yml toml xml xsl xslt svg tex typ"
+    textual && !matches!(extension.as_str(), "html" | "htm") && (source_mime
+        || "c h cc hh cpp hpp cxx hxx m mm cs fs fsx vb go rs py pyi rb php java kt kts swift scala sc js jsx mjs cjs ts tsx mts cts vue svelte css scss sass less sh bash zsh fish ps1 lua vim el ex exs erl hrl clj cljs cljc edn hs lhs ml mli r sql graphql gql proto nix json jsonc yaml yml toml xml xsl xslt svg tex typ md"
             .split_ascii_whitespace().any(|ext| ext == extension)
         || ["Makefile", "Dockerfile", "Containerfile", "Justfile", "justfile", "Rakefile", "Gemfile", "CMakeLists.txt", ".bashrc", ".zshrc", ".vimrc"].contains(&name))
 }
@@ -130,6 +131,8 @@ pub fn selection(text: &str, source: &Target, cwd: Option<&str>, nvim: &str) -> 
         return Err("open: working directory is not a directory".into());
     }
     let target = target_of(text, &cwd)?;
+    let mut command = Command::new("open");
+    let mut argument = OsStr::new(&target.argument);
     if let Some(path) = &target.path
         && path.is_file()
     {
@@ -138,11 +141,16 @@ pub fn selection(text: &str, source: &Target, cwd: Option<&str>, nvim: &str) -> 
         if !mime.status.success() {
             return Err(format!("file: {}", String::from_utf8_lossy(&mime.stderr).trim()));
         }
-        if is_code(path, String::from_utf8_lossy(&mime.stdout).trim()) {
+        let mime = String::from_utf8_lossy(&mime.stdout);
+        let mime = mime.trim();
+        if mime.starts_with("image/") {
+            command.arg("-R");
+            argument = path.as_os_str();
+        } else if is_code(path, mime) {
             return source.split(&cwd, &nvim_command(nvim, path, target.line, target.column)?).map(Some);
         }
     }
-    let output = Command::new("open").arg(&target.argument).current_dir(&cwd)
+    let output = command.arg(argument).current_dir(&cwd)
         .output().map_err(|e| format!("open: {e}"))?;
     if !output.status.success() {
         return Err(format!("open: {}", String::from_utf8_lossy(&output.stderr).trim()));
@@ -234,12 +242,63 @@ mod tests {
     }
 
     #[test]
-    fn source_detection_excludes_binaries_ordinary_text_and_markdown() {
+    fn local_images_use_finder_and_html_uses_default_app() {
+        const CHILD: &str = "REXFLASH_TEST_REVEAL_DIRECTORY";
+        if let Some(directory) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(directory);
+            let source = Target { session: "unused".into(), block: "unused".into() };
+            let image = dir.join("image with 'quotes' $(touch SHOULD_NOT_EXIST).png");
+            let svg = dir.join("icon.svg");
+            let html = dir.join("page with spaces.html");
+            let htm = dir.join("page.HTM");
+            for text in [image.to_str().unwrap().to_owned(),
+                format!("{}#L42C5", Url::from_file_path(&image).unwrap()),
+                svg.to_str().unwrap().to_owned(), html.to_str().unwrap().to_owned(),
+                Url::from_file_path(&htm).unwrap().to_string(), "https://example.com/image.png".to_owned()]
+            {
+                assert!(selection(&text, &source, dir.to_str(), "/unused/nvim").unwrap().is_none());
+            }
+            return;
+        }
+        let (dir, _) = fixture("images");
+        let image = dir.join("image with 'quotes' $(touch SHOULD_NOT_EXIST).png");
+        let svg = dir.join("icon.svg");
+        let html = dir.join("page with spaces.html");
+        let htm = dir.join("page.HTM");
+        fs::write(&html, "<!doctype html><html><title>Local page</title></html>").unwrap();
+        fs::write(&htm, "<html><title>Local page</title></html>").unwrap();
+        fs::write(&image, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02").unwrap();
+        fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).unwrap();
+        let executable = dir.join("open");
+        fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$REXFLASH_TEST_OPEN_ARGUMENTS\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let arguments = dir.join("arguments");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "open::tests::local_images_use_finder_and_html_uses_default_app", "--nocapture"])
+            .env(CHILD, &dir).env("PATH", &dir).env("REX_BIN", dir.join("unexpected-rex"))
+            .env("REXFLASH_TEST_OPEN_ARGUMENTS", &arguments).output().unwrap();
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_eq!(fs::read_to_string(arguments).unwrap(),
+            format!("-R\n{}\n-R\n{}\n-R\n{}\n{}\n{}\nhttps://example.com/image.png\n",
+                image.display(), image.display(), svg.display(), html.display(), Url::from_file_path(&htm).unwrap()));
+        assert!(!dir.join("SHOULD_NOT_EXIST").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_detection_includes_markdown_but_excludes_binaries_and_ordinary_text() {
         for (name, mime, code) in [
             ("source.ts", "text/plain", true), ("Makefile", "text/plain", true),
             ("script", "text/x-shellscript", true), ("config.json", "application/json", true),
             ("icon.svg", "image/svg+xml", true), ("empty.rs", "inode/x-empty", true),
-            ("source.ts", "video/mp2t", false), ("notes.md", "text/plain", false),
+            ("notes.md", "text/plain", true), ("notes.md", "text/markdown", true),
+            ("notes.MD", "text/plain", true), ("empty.md", "inode/x-empty", true),
+            ("source.ts", "video/mp2t", false), ("notes.md", "application/octet-stream", false),
+            ("notes.txt", "text/plain", false),
+            ("page.html", "text/html", false), ("page.htm", "text/plain", false),
+            ("page.HTML", "text/x-html", false), ("empty.html", "inode/x-empty", false),
+            ("page.htm", "application/xml", false),
             ("manual.pdf", "application/pdf", false), ("script", "text/plain", false),
         ] {
             assert_eq!(is_code(Path::new(name), mime), code, "{name}: {mime}");

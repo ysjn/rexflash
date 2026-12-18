@@ -11,7 +11,7 @@ use crate::hints;
 use crate::input::{self, Key, Modifier, Scroll};
 use crate::patterns::{self, Found, Pattern};
 use crate::render::{self, Marks, Style};
-use crate::rex::Target;
+use crate::rex::{CaptureJob, Size, Target};
 use crate::screen::{Line, Screen};
 use crossterm::{
     cursor::{Hide, Show},
@@ -25,6 +25,15 @@ use std::io::{self, BufWriter};
 pub enum Mode {
     Hint,
     Flash,
+}
+
+#[derive(Default)]
+pub struct LaunchOpts {
+    pub cols: Option<usize>,
+    pub rows: Option<usize>,
+    pub capture_file: Option<String>,
+    pub capture_live: bool,
+    pub no_history: bool,
 }
 
 pub struct Picked {
@@ -41,6 +50,9 @@ pub enum Step {
 }
 
 pub trait Overlay {
+    fn query(&self) -> String {
+        String::new()
+    }
     /// The rows on display: `rows` rows from row `top` of the screen. Only matches there get labels.
     fn set_view(&mut self, top: usize, rows: usize);
     fn marks(&self) -> Marks;
@@ -57,6 +69,7 @@ pub struct Loaded {
 }
 
 /// The last `n` lines of `s`, for `n` >= 1. Lines end with '\n'.
+#[cfg(test)]
 fn tail_lines(s: &str, n: usize) -> &str {
     s.rmatch_indices('\n').nth(n).map_or(s, |(i, _)| &s[i + 1..])
 }
@@ -67,24 +80,29 @@ fn lower(c: char) -> char {
 
 impl Loaded {
     /// `cols` and `pane_rows` are the size of the captured pane. Up to `scrollback` rows above its screen are kept.
+    #[cfg(test)]
     pub fn new(vt: &str, cols: usize, pane_rows: usize, scrollback: usize, patterns: &[Pattern]) -> Loaded {
+        let mut loaded = Self::capture(vt, cols, pane_rows, scrollback);
+        loaded.index(0, cols, patterns);
+        loaded
+    }
+
+    fn capture(vt: &str, cols: usize, pane_rows: usize, scrollback: usize) -> Loaded {
         let keep = pane_rows + scrollback;
-        // OSC 8 state can start before retained rows; keep its escapes but skip old cells.
-        let screen = if vt.contains("\x1b]8;") {
-            Screen::parse_tail(vt, cols, keep)
-        } else {
-            Screen::parse(tail_lines(vt, keep + 1), cols).tail(keep)
-        };
+        let screen = Screen::parse_recent(vt, cols, keep);
         let live_top = screen.rows.len().saturating_sub(pane_rows);
-        let lines = patterns::join_wrapped_urls(patterns, screen.lines(), cols);
-        let found = patterns::find_all(patterns, &lines);
-        Loaded { screen, lines, found, live_top }
+        Loaded { screen, lines: Vec::new(), found: Vec::new(), live_top }
+    }
+
+    fn index(&mut self, first: usize, cols: usize, patterns: &[Pattern]) {
+        self.lines = patterns::join_wrapped_matches(patterns, self.screen.lines_from(first), cols);
+        self.found = patterns::find_all(patterns, &self.lines);
     }
 
     /// Whether the character at `index` of line `line` is on display.
     fn in_view(&self, line: usize, index: usize, top: usize, rows: usize) -> bool {
         let row = self.lines[line].pos[index].0;
-        row >= top && row < top + rows
+        row >= top && row < top.saturating_add(rows)
     }
 }
 
@@ -102,11 +120,22 @@ pub fn scrolled(top: usize, total: usize, rows: usize, scroll: Scroll) -> usize 
     new.min(max)
 }
 
+#[cfg(test)]
 pub fn overlay<'a>(mode: Mode, loaded: &'a Loaded, cfg: &Config, view: (usize, usize)) -> Box<dyn Overlay + 'a> {
+    resume(mode, loaded, cfg, view, String::new())
+}
+
+fn resume<'a>(
+    mode: Mode,
+    loaded: &'a Loaded,
+    cfg: &Config,
+    view: (usize, usize),
+    query: String,
+) -> Box<dyn Overlay + 'a> {
     let alphabet = cfg.alphabet_chars();
     match mode {
         Mode::Hint => Box::new(Hint::new(loaded, alphabet, cfg.hint_position == "right", view)),
-        Mode::Flash => Box::new(Flash { loaded, alphabet, query: String::new(), view }),
+        Mode::Flash => Box::new(Flash { loaded, alphabet, query, view }),
     }
 }
 
@@ -266,6 +295,10 @@ fn flash_label_cell(line: &Line, h: &flash::Hit) -> (usize, usize) {
 }
 
 impl Overlay for Flash<'_> {
+    fn query(&self) -> String {
+        self.query.clone()
+    }
+
     fn set_view(&mut self, top: usize, rows: usize) {
         self.view = (top, rows);
     }
@@ -319,9 +352,7 @@ struct Guard;
 impl Guard {
     fn enter() -> io::Result<Guard> {
         terminal::enable_raw_mode()?;
-        let guard = Guard;
-        execute!(io::stdout(), EnterAlternateScreen, Hide)?;
-        Ok(guard)
+        Ok(Guard)
     }
 }
 
@@ -341,45 +372,197 @@ pub fn perform(cfg: &Config, picked: &Picked, target: &Target, cwd: Option<&str>
     actions::perform(cfg, &picked.text, picked.is_uri, picked.modifier, &picked.hint, target, cwd)
 }
 
-/// The float overlay: this process owns a terminal that covers the pane.
-pub fn run(mode: Mode, target: &Target, cfg: &Config, cwd: Option<&str>) -> Result<Option<Target>, String> {
-    // Capture while compiling patterns and fetching the size; neither needs the captured text.
-    let (patterns, size, vt) = std::thread::scope(|scope| {
-        let capture = scope.spawn(|| target.capture_vt());
-        let patterns = patterns::build(cfg.patterns.as_deref(), &cfg.extra)?;
-        let size = target.size()?;
-        let vt = capture.join().map_err(|_| "capture task panicked".to_string())??;
-        Ok::<_, String>((patterns, size, vt))
-    })?;
-    let loaded = Loaded::new(&vt, size.columns, size.rows, cfg.scrollback, &patterns);
+fn read_and_remove_capture_file(path: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok();
+    let _ = std::fs::remove_file(path);
+    content
+}
+
+/// Maps a scroll position from a live-only capture to the corresponding row once scrollback is prepended.
+fn remap_top_for_history(old_top: usize, old_total: usize, full_total: usize) -> usize {
+    full_total.saturating_sub(old_total.saturating_sub(old_top))
+}
+
+enum LoopOutcome {
+    Done(Option<Picked>),
+    Upgrade { query: String, top: usize, scroll: Scroll },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    out: &mut BufWriter<io::Stdout>,
+    mode: Mode,
+    loaded: &mut Loaded,
+    pane_cols: usize,
+    patterns: &[Pattern],
+    cfg: &Config,
+    style: &Style,
+    mut top: usize,
+    mut initial_query: String,
+    spawn_history: Option<&Target>,
+    history_job: &mut Option<CaptureJob>,
+) -> Result<LoopOutcome, String> {
     let total = loaded.screen.rows.len();
+    let (mut cols, mut rows) = terminal::size().map_err(io_err)?;
+    let mut first = total;
+    let mut active: Option<Box<dyn Overlay>> = None;
+    let mut history_started = history_job.is_some();
+    let mut first_frame = true;
+    loop {
+        if !first_frame {
+            // The size is read for every subsequent frame. Rex resizes a new float a moment after it starts.
+            (cols, rows) = terminal::size().map_err(io_err)?;
+        }
+        first_frame = false;
+        let (cols_u, rows_u) = (cols as usize, rows as usize);
+        top = top.min(total.saturating_sub(rows_u));
+        // An empty flash query has no marks. Flush the first frame before indexing.
+        let plain = active.is_none() && matches!(mode, Mode::Flash) && initial_query.is_empty();
+        if plain {
+            render::draw(out, &loaded.screen, &Marks::default(), style, cols_u, top, rows_u).map_err(io_err)?;
+            if !history_started {
+                history_started = true;
+                if let Some(target) = spawn_history {
+                    *history_job = Some(target.spawn_capture_vt());
+                }
+            }
+        }
+        if active.is_none() || top < first {
+            // Index visible rows (plus wrapped context) initially, and expand once on first scroll into history.
+            first = if active.is_none() { loaded.screen.context_start(top, pane_cols) } else { 0 };
+            let query = active.map(|o| o.query()).unwrap_or_else(|| std::mem::take(&mut initial_query));
+            loaded.index(first, pane_cols, patterns);
+            active = Some(resume(mode, loaded, cfg, (top, rows_u), query));
+        }
+        let overlay = active.as_mut().unwrap();
+        overlay.set_view(top, rows_u);
+        if !plain {
+            render::draw(out, &loaded.screen, &overlay.marks(), style, cols_u, top, rows_u).map_err(io_err)?;
+            if !history_started {
+                history_started = true;
+                if let Some(target) = spawn_history {
+                    *history_job = Some(target.spawn_capture_vt());
+                }
+            }
+        }
+        match input::read().map_err(io_err)? {
+            Key::Redraw => {
+                queue!(out, Clear(ClearType::All)).map_err(io_err)?;
+            }
+            Key::Scroll(s) if history_job.is_some() => {
+                return Ok(LoopOutcome::Upgrade {
+                    query: overlay.query(),
+                    top,
+                    scroll: s,
+                });
+            }
+            Key::Scroll(s) => top = scrolled(top, total, rows_u, s),
+            key => match overlay.step(key) {
+                Step::Continue => {}
+                Step::Pick(p) => return Ok(LoopOutcome::Done(Some(p))),
+                Step::Cancel => return Ok(LoopOutcome::Done(None)),
+            },
+        }
+    }
+}
+
+/// The float overlay: this process owns a terminal that covers the pane.
+pub fn run(
+    mode: Mode,
+    target: &Target,
+    cfg: &Config,
+    cwd: Option<&str>,
+    launch: &LaunchOpts,
+) -> Result<Option<Target>, String> {
+    let prefetched_vt = launch.capture_file.as_deref().and_then(read_and_remove_capture_file);
+    let prefetched_size = match (launch.cols, launch.rows) {
+        (Some(columns), Some(rows)) => Some(Size { columns, rows }),
+        _ => None,
+    };
+    let is_live_only = prefetched_vt.is_some() && launch.capture_live;
+
+    let (patterns, size, vt) = match (prefetched_size, prefetched_vt) {
+        (Some(size), Some(vt)) => {
+            let patterns = patterns::build(cfg.patterns.as_deref(), &cfg.extra)?;
+            (patterns, size, vt)
+        }
+        (opt_size, opt_vt) => std::thread::scope(|scope| {
+            let capture = opt_vt.is_none().then(|| scope.spawn(|| target.capture_vt()));
+            let size_job = opt_size.is_none().then(|| scope.spawn(|| target.size()));
+            let patterns = patterns::build(cfg.patterns.as_deref(), &cfg.extra)?;
+            let size = match (opt_size, size_job) {
+                (Some(s), _) => s,
+                (None, Some(j)) => j.join().map_err(|_| "size task panicked".to_string())??,
+                _ => unreachable!(),
+            };
+            let vt = match (opt_vt, capture) {
+                (Some(v), _) => v,
+                (None, Some(j)) => j.join().map_err(|_| "capture task panicked".to_string())??,
+                _ => unreachable!(),
+            };
+            Ok::<_, String>((patterns, size, vt))
+        })?,
+    };
+
+    let initial_scrollback = if is_live_only { 0 } else { cfg.scrollback };
+    let mut loaded = Loaded::capture(&vt, size.columns, size.rows, initial_scrollback);
+    drop(vt);
     let style = style(cfg, cfg.dim);
-    let mut top = loaded.live_top;
+    let wants_history = is_live_only && cfg.scrollback > 0 && !launch.no_history;
 
     let picked = {
         let _guard = Guard::enter().map_err(io_err)?;
-        let (_, rows) = terminal::size().map_err(io_err)?;
-        top = top.min(total.saturating_sub(rows as usize));
-        let mut overlay = overlay(mode, &loaded, cfg, (top, rows as usize));
-        let mut out = BufWriter::new(io::stdout());
-        queue!(out, Clear(ClearType::All)).map_err(io_err)?;
-        loop {
-            // The size is read for every frame. Rex resizes a new float a moment after it starts.
-            let (cols, rows) = terminal::size().map_err(io_err)?;
-            let (cols, rows) = (cols as usize, rows as usize);
-            top = top.min(total.saturating_sub(rows));
-            overlay.set_view(top, rows);
-            render::draw(&mut out, &loaded.screen, &overlay.marks(), &style, cols, top, rows).map_err(io_err)?;
-            match input::read().map_err(io_err)? {
-                Key::Redraw => {
-                    queue!(out, Clear(ClearType::All)).map_err(io_err)?;
+        let mut out = BufWriter::with_capacity(65536, io::stdout());
+        queue!(out, EnterAlternateScreen, Hide, Clear(ClearType::All)).map_err(io_err)?;
+        let mut history_job: Option<CaptureJob> = None;
+        let spawn_history = wants_history.then_some(target);
+        let live_top = loaded.live_top;
+        match run_loop(
+            &mut out,
+            mode,
+            &mut loaded,
+            size.columns,
+            &patterns,
+            cfg,
+            &style,
+            live_top,
+            String::new(),
+            spawn_history,
+            &mut history_job,
+        )? {
+            LoopOutcome::Done(p) => p,
+            LoopOutcome::Upgrade { query, top, scroll } => {
+                let mut full_loaded = history_job
+                    .take()
+                    .and_then(|job| job.wait().ok())
+                    .map(|full_vt| Loaded::capture(&full_vt, size.columns, size.rows, cfg.scrollback));
+                let old_total = loaded.screen.rows.len();
+                let upgraded = full_loaded.is_some();
+                let active_loaded = full_loaded.as_mut().unwrap_or(&mut loaded);
+                let full_total = active_loaded.screen.rows.len();
+                let (_, rows) = terminal::size().map_err(io_err)?;
+                let base_top = if upgraded {
+                    remap_top_for_history(top, old_total, full_total)
+                } else {
+                    top
+                };
+                let next_top = scrolled(base_top, full_total, rows as usize, scroll);
+                match run_loop(
+                    &mut out,
+                    mode,
+                    active_loaded,
+                    size.columns,
+                    &patterns,
+                    cfg,
+                    &style,
+                    next_top,
+                    query,
+                    None,
+                    &mut None,
+                )? {
+                    LoopOutcome::Done(p) => p,
+                    LoopOutcome::Upgrade { .. } => unreachable!(),
                 }
-                Key::Scroll(s) => top = scrolled(top, total, rows, s),
-                key => match overlay.step(key) {
-                    Step::Continue => {}
-                    Step::Pick(p) => break Some(p),
-                    Step::Cancel => break None,
-                },
             }
         }
     };
@@ -451,6 +634,38 @@ mod tests {
             assert_eq!(pick(hint.step(Key::Char('a', modifier))).0, expected);
         }
         for query in ["seventh", "sixth-segment/seventh"] {
+            let mut flash = overlay(Mode::Flash, &l, &cfg("{}"), (0, 2));
+            for ch in query.chars() {
+                assert!(matches!(flash.step(Key::Char(ch, Modifier::Main)), Step::Continue));
+            }
+            assert_eq!(pick(flash.step(Key::Enter)).0, expected);
+        }
+    }
+
+    #[test]
+    fn codex_hyphen_wrapped_path_is_one_target_in_hint_and_flash() {
+        let vt = concat!(
+            "  変更範囲と検証項目は採用に向けた追加調査・設計案 (\x1b[7;32m/private/tmp/gemini-api-audit-\x1b[0m\r\n",
+            "  \x1b[7;32m20261125/adoption-plan.md\x1b[0m)にまとめました。\n",
+        );
+        let expected = "/private/tmp/gemini-api-audit-20261125/adoption-plan.md";
+        let l = Loaded::new(vt, 87, 2, 0, &patterns::build(None, &[]).unwrap());
+        assert_eq!(l.screen.rows[0].len(), 82);
+        assert_eq!(l.screen.rows.len(), 2);
+        assert_eq!(l.found.len(), 1);
+        assert_eq!(l.found[0].text, expected);
+        let line = &l.lines[l.found[0].line];
+        let boundary = line.char_index(line.text.find("20261125").unwrap());
+        assert_eq!(line.pos[boundary], (1, 2));
+
+        for modifier in [Modifier::Main, Modifier::Ctrl, Modifier::Shift, Modifier::Alt] {
+            let mut hint = overlay(Mode::Hint, &l, &cfg("{}"), (0, 2));
+            assert_eq!(hint.marks().labels.len(), 1);
+            assert!(hint.marks().highlight.contains(&(1, 2)));
+            assert!(!hint.marks().highlight.contains(&(1, 1)));
+            assert_eq!(pick(hint.step(Key::Char('a', modifier))).0, expected);
+        }
+        for query in ["20261125", "audit-20261125"] {
             let mut flash = overlay(Mode::Flash, &l, &cfg("{}"), (0, 2));
             for ch in query.chars() {
                 assert!(matches!(flash.step(Key::Char(ch, Modifier::Main)), Step::Continue));
@@ -650,5 +865,54 @@ mod tests {
         let mut o = overlay(Mode::Hint, &l, &cfg("{}"), (0, usize::MAX));
         o.set_view(l.live_top, 2);
         assert_eq!(pick(o.step(Key::Char('a', Modifier::Main))).0, "https://example.com/history");
+    }
+
+    #[test]
+    fn lazy_index_keeps_absolute_positions_and_flash_query_on_scroll() {
+        let pats = patterns::build(None, &[]).unwrap();
+        let mut l = Loaded::capture(FIVE_ROWS, 80, 2, 10);
+        let first = l.screen.context_start(l.live_top, 80);
+        l.index(first, 80, &pats);
+        assert_eq!(l.lines.len(), 2);
+        let config = cfg("{}");
+        let mut flash = overlay(Mode::Flash, &l, &config, (3, 2));
+        flash.step(Key::Char('p', Modifier::Main));
+        assert!(flash.marks().highlight.contains(&(3, 0)));
+        let query = flash.query();
+        drop(flash);
+        l.index(0, 80, &pats);
+        let flash = resume(Mode::Flash, &l, &config, (0, 2), query);
+        assert!(flash.marks().highlight.contains(&(0, 0)));
+        assert_eq!(flash.marks().highlight.len(), 2);
+    }
+
+    #[test]
+    fn live_index_includes_wrapped_context_and_inherited_links() {
+        let pats = patterns::build(None, &[]).unwrap();
+        for (vt, expected) in [
+            ("history\n  /src/long-\n  filename.rs", "/src/long-filename.rs"),
+            ("history\nhttps://example.com/longer", "https://example.com/longer"),
+            ("\x1b]8;;https://hidden\x07history\nolder\nvisible", "https://hidden"),
+        ] {
+            let mut l = Loaded::capture(vt, 16, 1, 1);
+            l.index(l.screen.context_start(l.live_top, 16), 16, &pats);
+            assert_eq!(l.found.last().unwrap().text, expected);
+        }
+    }
+
+    #[test]
+    fn remap_top_for_history_aligns_live_view_when_scrollback_loads() {
+        assert_eq!(remap_top_for_history(0, 76, 2076), 2000);
+        assert_eq!(remap_top_for_history(2, 76, 2076), 2002);
+        assert_eq!(remap_top_for_history(0, 76, 76), 0);
+    }
+
+    #[test]
+    fn read_and_remove_capture_file_unlinks_after_reading() {
+        let path = std::env::temp_dir().join(format!("rexflash-cap-test-{}", std::process::id()));
+        std::fs::write(&path, "hello\r\n").unwrap();
+        assert_eq!(read_and_remove_capture_file(path.to_str().unwrap()).as_deref(), Some("hello\r\n"));
+        assert!(!path.exists());
+        assert_eq!(read_and_remove_capture_file(path.to_str().unwrap()), None);
     }
 }
