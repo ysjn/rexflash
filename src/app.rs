@@ -206,6 +206,31 @@ impl<'a> Hint<'a> {
     }
 }
 
+fn is_frame_char(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '│' | '┃' | '║' | '|' | '>' | '█'..='▏')
+}
+
+/// Whether `curr` continues the same wrapped OSC 8 hyperlink from the end of the previous row.
+fn is_wrapped_link_continuation(lines: &[Line], prev: &Found, curr: &Found) -> bool {
+    if !prev.is_uri || !curr.is_uri || prev.text != curr.text {
+        return false;
+    }
+    let prev_line = &lines[prev.line];
+    let curr_line = &lines[curr.line];
+    if prev.end == 0 || curr.start >= curr_line.pos.len() {
+        return false;
+    }
+    let prev_end_row = prev_line.pos[prev.end - 1].0;
+    let curr_start_row = curr_line.pos[curr.start].0;
+    if prev_end_row + 1 != curr_start_row {
+        return false;
+    }
+    let prev_tail_byte = prev_line.byte.get(prev.end).copied().unwrap_or(prev_line.text.len());
+    let curr_head_byte = curr_line.byte[curr.start];
+    prev_line.text[prev_tail_byte..].chars().all(is_frame_char)
+        && curr_line.text[..curr_head_byte].chars().all(is_frame_char)
+}
+
 impl Overlay for Hint<'_> {
     fn set_view(&mut self, top: usize, rows: usize) {
         if self.view != (top, rows) {
@@ -216,24 +241,43 @@ impl Overlay for Hint<'_> {
 
     fn marks(&self) -> Marks {
         let mut marks = Marks::default();
-        for (i, f) in self.loaded.found.iter().enumerate() {
-            let Some(label) = self.group_of[i].and_then(|g| self.labels.get(g)) else {
-                continue;
-            };
-            if !label.starts_with(&self.typed) {
-                continue;
+        let typed_len = self.typed.chars().count();
+        let visible: Vec<(usize, &str)> = self.loaded.found.iter().enumerate()
+            .filter_map(|(i, _)| {
+                let label = self.group_of[i].and_then(|g| self.labels.get(g))?.as_str();
+                label.starts_with(&self.typed).then_some((i, label))
+            })
+            .collect();
+        let mut idx = 0;
+        while idx < visible.len() {
+            let (_, label) = visible[idx];
+            let mut end = idx + 1;
+            while end < visible.len()
+                && is_wrapped_link_continuation(
+                    &self.loaded.lines,
+                    &self.loaded.found[visible[end - 1].0],
+                    &self.loaded.found[visible[end].0],
+                )
+            {
+                end += 1;
             }
-            let pos = &self.loaded.lines[f.line].pos;
-            for &cell in &pos[f.start..f.end] {
-                marks.highlight.insert(cell);
+            let mut cells = Vec::new();
+            for &(i, _) in &visible[idx..end] {
+                let f = &self.loaded.found[i];
+                let slice = &self.loaded.lines[f.line].pos[f.start..f.end];
+                for &cell in slice {
+                    marks.highlight.insert(cell);
+                }
+                cells.extend_from_slice(slice);
             }
-            let rest: Vec<char> = label.chars().skip(self.typed.chars().count()).collect();
-            if rest.len() <= f.end - f.start {
-                let first = if self.right { f.end - rest.len() } else { f.start };
+            let rest: Vec<char> = label.chars().skip(typed_len).collect();
+            if rest.len() <= cells.len() {
+                let start = if self.right { cells.len() - rest.len() } else { 0 };
                 for (k, ch) in rest.into_iter().enumerate() {
-                    marks.labels.insert(pos[first + k], ch);
+                    marks.labels.insert(cells[start + k], ch);
                 }
             }
+            idx = end;
         }
         marks
     }
@@ -841,6 +885,53 @@ mod tests {
         let o = overlay(Mode::Hint, &l, &cfg("{}"), (0, usize::MAX));
         assert_eq!(o.marks().labels.len(), 2);
         assert!(o.marks().labels.values().all(|&c| c == 'a'));
+    }
+
+    #[test]
+    fn hint_places_one_label_on_wrapped_osc8_hyperlink_and_highlights_all_rows() {
+        // Re-emitted OSC 8 per wrapped line (inside a TUI box) and single OSC 8 spanning CRLF.
+        for (vt, left_pos, right_pos, highlight_cell) in [
+            (
+                "│ See \x1b]8;;https://example.com/a\x07https://example.com/\x1b]8;;\x07 │\r\n\
+                 │ \x1b]8;;https://example.com/a\x07continued/path\x1b]8;;\x07 ok   │\n",
+                (0, 6),
+                (1, 15),
+                (1, 2),
+            ),
+            (
+                "  \x1b]8;;https://example.com/b\x07first-row\r\n  second-row\x1b]8;;\x07\n",
+                (0, 2),
+                (1, 11),
+                (1, 2),
+            ),
+        ] {
+            let l = Loaded::new(vt, 80, 3, 0, &patterns::build(None, &[]).unwrap());
+            let left = overlay(Mode::Hint, &l, &cfg("{}"), (0, 3));
+            let marks = left.marks();
+            assert_eq!(marks.labels.len(), 1, "{vt:?}");
+            assert_eq!(marks.labels.get(&left_pos), Some(&'a'), "{vt:?}");
+            assert!(marks.highlight.contains(&highlight_cell), "{vt:?}");
+
+            let right = overlay(Mode::Hint, &l, &cfg(r#"{"hint_position":"right"}"#), (0, 3));
+            let rmarks = right.marks();
+            assert_eq!(rmarks.labels.len(), 1, "{vt:?}");
+            assert_eq!(rmarks.labels.get(&right_pos), Some(&'a'), "{vt:?}");
+        }
+    }
+
+    #[test]
+    fn hint_keeps_label_when_wrapped_osc8_first_row_scrolls_off_and_on_distinct_list_items() {
+        let wrapped = "\x1b]8;;https://example.com/a\x07row0\r\nrow1\x1b]8;;\x07\n";
+        let l = Loaded::new(wrapped, 80, 2, 0, &patterns::build(None, &[]).unwrap());
+        let scrolled = overlay(Mode::Hint, &l, &cfg("{}"), (1, 1));
+        assert_eq!(scrolled.marks().labels.get(&(1, 0)), Some(&'a'));
+
+        let list = "- \x1b]8;;https://example.com/a\x07item1\x1b]8;;\x07\r\n- \x1b]8;;https://example.com/a\x07item2\x1b]8;;\x07\n";
+        let l2 = Loaded::new(list, 80, 2, 0, &patterns::build(None, &[]).unwrap());
+        let o2 = overlay(Mode::Hint, &l2, &cfg("{}"), (0, 2));
+        assert_eq!(o2.marks().labels.len(), 2);
+        assert_eq!(o2.marks().labels.get(&(0, 2)), Some(&'a'));
+        assert_eq!(o2.marks().labels.get(&(1, 2)), Some(&'a'));
     }
 
     #[test]
