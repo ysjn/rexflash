@@ -16,7 +16,7 @@ mod render;
 mod rex;
 mod screen;
 
-use app::Mode;
+use app::{LaunchOpts, Mode};
 use config::Config;
 use rex::Target;
 
@@ -28,23 +28,44 @@ struct Args {
     cwd: Option<String>,
     /// JSON text, parsed when the overlay starts so that a bad config shows in the overlay.
     config: Option<String>,
+    launch: LaunchOpts,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut args = std::env::args().skip(1);
+fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mode = match args.next().as_deref() {
         Some("hint") => Mode::Hint,
         Some("flash") => Mode::Flash,
         _ => return Err(USAGE.into()),
     };
     let (mut session, mut block, mut cwd, mut config) = (None, None, None, None);
+    let mut launch = LaunchOpts::default();
     while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--capture-live" => {
+                launch.capture_live = true;
+                continue;
+            }
+            "--no-history" => {
+                launch.no_history = true;
+                continue;
+            }
+            _ => {}
+        }
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--session" => session = Some(value),
             "--block" => block = Some(value),
             "--cwd" => cwd = Some(value),
             "--config" => config = Some(value),
+            "--cols" => {
+                let n = value.parse::<usize>().ok().filter(|&n| n > 0).ok_or("--cols must be a positive integer")?;
+                launch.cols = Some(n);
+            }
+            "--rows" => {
+                let n = value.parse::<usize>().ok().filter(|&n| n > 0).ok_or("--rows must be a positive integer")?;
+                launch.rows = Some(n);
+            }
+            "--capture-file" => launch.capture_file = Some(value),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
@@ -56,7 +77,12 @@ fn parse_args() -> Result<Args, String> {
         },
         cwd,
         config,
+        launch,
     })
+}
+
+fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
 }
 
 /// A failure shows in the overlay until a key is pressed; otherwise Rex would close it at once.
@@ -76,8 +102,15 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let result = Config::from_optional_json(args.config.as_deref())
-        .and_then(|config| app::run(args.mode, &args.target, &config, args.cwd.as_deref()));
+    let result = match Config::from_optional_json(args.config.as_deref()) {
+        Ok(config) => app::run(args.mode, &args.target, &config, args.cwd.as_deref(), &args.launch),
+        Err(e) => {
+            if let Some(path) = args.launch.capture_file.as_deref() {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(e)
+        }
+    };
     if let Err(e) = &result {
         show_error(e);
     }
@@ -86,4 +119,41 @@ fn main() {
         _ => args.target.focus(),
     }
     std::process::exit(i32::from(result.is_err()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args_from(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn parses_prefetch_and_history_flags() {
+        let parsed = parse(&[
+            "hint", "--session", "s1", "--block", "b1", "--cwd", "/tmp",
+            "--cols", "122", "--rows", "76", "--capture-file", "/tmp/cap.vt",
+            "--capture-live", "--no-history",
+        ]).unwrap();
+        assert_eq!(parsed.target.session, "s1");
+        assert_eq!(parsed.target.block, "b1");
+        assert_eq!(parsed.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(parsed.launch.cols, Some(122));
+        assert_eq!(parsed.launch.rows, Some(76));
+        assert_eq!(parsed.launch.capture_file.as_deref(), Some("/tmp/cap.vt"));
+        assert!(parsed.launch.capture_live);
+        assert!(parsed.launch.no_history);
+    }
+
+    #[test]
+    fn rejects_invalid_cols_and_rows() {
+        for bad in [
+            &["hint", "--session", "s", "--block", "b", "--cols", "0"][..],
+            &["hint", "--session", "s", "--block", "b", "--rows", "abc"][..],
+            &["flash", "--session", "s", "--block", "b", "--cols"][..],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
 }

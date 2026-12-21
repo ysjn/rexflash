@@ -114,9 +114,11 @@ lookup failures stop the paste instead of guessing the target's input mode.
 `:open:` runs macOS `open` on the match. For `src/main.rs:42:5` it opens `src/main.rs`. `~/` is
 expanded, and relative paths resolve against the working directory of the pane.
 
-Set `nvim = "/path/to/nvim"` to open recognized source/config files in a new
-Neovim pane to the left instead. MIME checks exclude binary files; ordinary
-text/Markdown, directories, images other than SVG, and URLs retain macOS Open.
+Set `nvim = "/path/to/nvim"` to open recognized source/config files and `.md`
+Markdown files in a new Neovim pane to the left instead. Local images, including
+SVG, are selected in Finder with `open -R`. MIME checks exclude binary files from
+Neovim; HTML (`.html` and `.htm`) uses macOS Open for the default browser.
+Ordinary text, directories, and URLs also retain macOS Open.
 Paths with `:line[:column]` or `#Lline[Ccolumn]`, and local `file://` URIs,
 preserve their location in Neovim. Existing filenames take precedence over
 location suffixes. The editor keeps focus after the overlay closes; other
@@ -131,7 +133,7 @@ one hyperlink. Hyperlinks are recognized independently of the `patterns` option 
 over overlapping regex matches. They work across wrapped rows, and repeated destinations share a
 hint label. Destinations must be absolute URIs without whitespace or control characters; other OSC
 sequences are ignored. Opening a hyperlink passes its URI unchanged to macOS
-`open`, except local source-file URIs when `nvim` is configured.
+`open`, except local source-file and image URIs when `nvim` is configured.
 
 ## Patterns
 
@@ -160,8 +162,10 @@ By default hint mode looks for all of these except `digit`:
 When matches overlap, the more specific pattern wins: a URL beats the path inside it, and `file-line` beats `path`. A match that wraps
 over two rows counts as one match.
 
-URLs hard-wrapped by TUIs such as Codex are also joined when they reach the pane's right edge and
-continue on an indented line. Screen positions are preserved in both Hint and Flash modes. This
+URLs and file paths hard-wrapped by TUIs such as Codex are also joined when they reach the pane's
+right edge and continue on an indented line. A break after a hyphen may leave space at the edge;
+it is joined when the next word does not fit in the remaining columns.
+Hyphens, file locations, and screen positions are preserved in both Hint and Flash modes. This
 uses visible layout, so an intentional line break with the same layout can be ambiguous; explicit
 OSC 8 destinations take precedence.
 
