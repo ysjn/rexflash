@@ -2,6 +2,16 @@
 
 Keyboard-driven hints and flash search for [Rex](https://www.superlogical.com/rex/docs) terminal panes.
 
+## Fork improvements (`ysjn/rexflash`)
+
+Compared to upstream [`g4rcez/rexflash`](https://github.com/g4rcez/rexflash), this fork adds:
+
+- **Much faster overlay startup:** Two-stage Lua RPC prefetch (full history up to 384 KiB in 1–2 RPCs; active screen + cancellable background capture for larger scrollback) passed via a `0600` temp file with `options.size`, eliminating `rex` CLI startup overhead on launch. Combined with fast reverse-OSC 8 VT parsing, lazy viewport indexing, instant plain first-frame rendering in Flash mode, lazy ASCII/Unicode regex compilation, and single-buffer frame rendering.
+- **OSC 8 hyperlinks in Hint and Flash modes:** Detects hidden OSC 8 destinations across wrapped rows and discarded history, searches visible link text in Flash mode while picking the destination URI, and renders a single hint label for multi-line wrapped OSC 8 hyperlinks while highlighting all wrapped rows.
+- **TUI hard-wrapped URLs and paths:** Rejoins URLs and file paths (including hyphen breaks and `:line:col` suffixes) hard-wrapped by TUIs such as Codex while preserving screen coordinates in both Hint and Flash modes.
+- **Native Neovim & Finder routing for `:open:`:** Opens recognized source/config files and `.md` Markdown files (preserving `:line[:col]`, `#Lline[Ccol]`, and local `file://` URIs) in a left Neovim split when `nvim` is configured; reveals local images (including SVG) in Finder (`open -R`); keeps HTML files and URLs on macOS `open`.
+- **Safer paste & Codex Vim support:** Uses bracketed paste when enabled by the target terminal and enters Insert mode automatically when pasting into foreground Codex in `Vim: Normal` mode.
+
 Press a key and every URL, path, git hash, IP address and more in the focused pane gets a short
 label. Press the label to copy it, paste it at your prompt, or open it. No mouse, no copy mode.
 
